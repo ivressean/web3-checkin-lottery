@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>活動現場即時簽到與抽獎系統</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/ethers/6.13.4/ethers.umd.min.js"></script>
+  <style>
+    body { font-family: "Microsoft JhengHei", sans-serif; max-width: 680px; margin: 36px auto; padding: 0 16px; background: #f8fafc; color: #1e293b; }
+    .card { background: #fff; border-radius: 12px; padding: 20px; margin-bottom: 14px; box-shadow: 0 2px 8px rgba(0,0,0,0.06); }
+    button { padding: 10px 16px; border: none; border-radius: 8px; cursor: pointer; font-size: 15px; font-weight: bold; margin-right: 8px; }
+    .btn-primary { background: #2563eb; color: #fff; }
+    .btn-success { background: #059669; color: #fff; }
+    .btn-warn { background: #d97706; color: #fff; }
+    button:disabled { background: #94a3b8; cursor: not-allowed; }
+    #statusBox { padding: 12px; border-radius: 8px; background: #e0f2fe; color: #0369a1; margin-bottom: 14px; font-weight: bold; }
+    ul { padding-left: 20px; word-break: break-all; }
+  </style>
+</head>
+<body>
+  <h2>活動現場即時簽到與抽獎系統</h2>
+  <div id="statusBox">狀態：尚未連接錢包</div>
+
+  <div class="card">
+    <button class="btn-primary" onclick="connectWallet()">1. 連接 MetaMask</button>
+    <p>錢包地址：<span id="walletAddress">未連線</span></p>
+    <p>網路狀態：<span id="networkName">未知</span></p>
+  </div>
+
+  <div class="card">
+    <h3>參與者簽到</h3>
+    <button id="btnCheckIn" class="btn-success" onclick="handleCheckIn()" disabled>2. 立即簽到</button>
+    <p>我的簽到狀態：<span id="myStatus">-</span></p>
+  </div>
+
+  <div class="card">
+    <h3>主辦方操作（限 Owner）</h3>
+    <button id="btnToggle" class="btn-primary" onclick="toggleCheckIn(false)" disabled>關閉簽到</button>
+    <button id="btnOpen" class="btn-primary" onclick="toggleCheckIn(true)" disabled>開啟簽到</button>
+    <button id="btnDraw" class="btn-warn" onclick="handleDrawWinner()" disabled>3. 公開抽獎</button>
+  </div>
+
+  <div class="card">
+    <h3>鏈上即時看板</h3>
+    <p>簽到狀態：<strong id="openStatus">-</strong></p>
+    <p>總人數：<strong id="totalCount">0</strong></p>
+    <p>最新中獎者：<strong id="winnerAddress">尚未開獎</strong></p>
+    <ul id="participantList"></ul>
+  </div>
+
+  <script>
+    // 替換成你在 Remix Deployed Contracts 複製的完整合約地址
+    const CONTRACT_ADDRESS = "0xBc380c8AbFD581ba1572cAbA8751A6Aad4d40b64";
+
+    const CONTRACT_ABI = [
+      "function setCheckInOpen(bool _open) external",
+      "function checkIn() external",
+      "function drawWinner() external",
+      "function isCheckInOpen() external view returns (bool)",
+      "function hasCheckedIn(address user) external view returns (bool)",
+      "function lastWinner() external view returns (address)",
+      "function getParticipantCount() external view returns (uint256)",
+      "function getParticipants() external view returns ((address addr,uint256 timestamp)[])"
+    ];
+
+    let provider, signer, contract, userAddress;
+    const setStatus = (msg) => { document.getElementById("statusBox").innerText = "狀態：" + msg; };
+
+    async function connectWallet() {
+  if (!window.ethereum) return setStatus("請先安裝 MetaMask");
+  try {
+    setStatus("正在要求切換至 Base Sepolia...");
+    try {
+      await window.ethereum.request({
+        method: "wallet_switchEthereumChain",
+        params: [{ chainId: "0x14a34" }]
+      });
+    } catch (switchError) {
+      // 4902 代表錢包裡尚未新增 Base Sepolia，順便幫它加上
+      if (switchError.code === 4902) {
+        await window.ethereum.request({
+          method: "wallet_addEthereumChain",
+          params: [{
+            chainId: "0x14a34",
+            chainName: "Base Sepolia Testnet",
+            nativeCurrency: { name: "ETH", symbol: "ETH", decimals: 18 },
+            rpcUrls: ["https://sepolia.base.org"],
+            blockExplorerUrls: ["https://sepolia.basescan.org"]
+          }]
+        });
+      } else {
+        throw switchError;
+      }
+    }
+
+    provider = new ethers.BrowserProvider(window.ethereum);
+    await provider.send("eth_requestAccounts", []);
+    const network = await provider.getNetwork();
+    document.getElementById("networkName").innerText = `Chain ID: ${network.chainId}`;
+    if (network.chainId !== 84532n) {
+      return setStatus("請切換至 Base Sepolia (84532)");
+    }
+
+    signer = await provider.getSigner();
+    userAddress = await signer.getAddress();
+    document.getElementById("walletAddress").innerText = userAddress;
+    contract = new ethers.Contract(CONTRACT_ADDRESS, CONTRACT_ABI, signer);
+
+    ["btnCheckIn", "btnToggle", "btnOpen", "btnDraw"].forEach(id => {
+      document.getElementById(id).disabled = false;
+    });
+    setStatus("錢包已連線");
+    await refreshBoard();
+  } catch (e) {
+    setStatus("連線失敗：" + (e.shortMessage || e.message));
+  }
+}
+
+    async function refreshBoard() {
+      const [isOpen, count, list, winner, checked] = await Promise.all([
+        contract.isCheckInOpen(),
+        contract.getParticipantCount(),
+        contract.getParticipants(),
+        contract.lastWinner(),
+        contract.hasCheckedIn(userAddress)
+      ]);
+      document.getElementById("openStatus").innerText = isOpen ? "開放中" : "已關閉";
+      document.getElementById("totalCount").innerText = count.toString();
+      document.getElementById("winnerAddress").innerText =
+        winner === "0x0000000000000000000000000000000000000000" ? "尚未開獎" : winner;
+      document.getElementById("myStatus").innerText = checked ? "已簽到" : "未簽到";
+
+      const ul = document.getElementById("participantList");
+      ul.innerHTML = "";
+      list.forEach((p, i) => {
+        const li = document.createElement("li");
+        li.innerText = `#${i + 1} ${p.addr}`;
+        ul.appendChild(li);
+      });
+    }
+
+    async function handleCheckIn() {
+      const btn = document.getElementById("btnCheckIn");
+      btn.disabled = true;
+      try {
+        setStatus("請在 MetaMask 確認簽到...");
+        const tx = await contract.checkIn();
+        setStatus("等待區塊確認中...");
+        await tx.wait();
+        setStatus("簽到成功");
+        await refreshBoard();
+      } catch (e) {
+        setStatus("簽到失敗：" + (e.reason || e.shortMessage || "可能已重複簽到或已關閉"));
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function toggleCheckIn(open) {
+      try {
+        const tx = await contract.setCheckInOpen(open);
+        await tx.wait();
+        setStatus(open ? "已開啟簽到" : "已關閉簽到");
+        await refreshBoard();
+      } catch (e) {
+        setStatus("操作失敗：" + (e.reason || e.shortMessage || "僅主辦方可操作"));
+      }
+    }
+
+    async function handleDrawWinner() {
+      const btn = document.getElementById("btnDraw");
+      btn.disabled = true;
+      try {
+        const tx = await contract.drawWinner();
+        await tx.wait();
+        setStatus("開獎完成");
+        await refreshBoard();
+      } catch (e) {
+        setStatus("開獎失敗：" + (e.reason || e.shortMessage || "僅主辦方可開獎或尚無人簽到"));
+      } finally {
+        btn.disabled = false;
+      }
+    }
+  </script>
+</body>
+</html>
